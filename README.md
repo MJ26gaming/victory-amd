@@ -37,6 +37,7 @@ The launcher detects your GPU generation, VRAM, RAM and CPU threads and picks se
 | Window | Borderless, Windowed | |
 | F3 overlay at start | Off, On | F3 toggles it in game either way |
 | Mouse and keyboard | On, Off | |
+| Ultrawide | Auto, Off | Auto: on a monitor wider than 16:9 the free VI-Ultrawide mod is downloaded once (hash-checked) for the right resolution, FOV and HUD |
 | Advanced switches | `VICTORY_NAME=value` or `MIMALLOC_NAME=value` pairs | `;` separated (values may contain spaces); for testing only |
 
 | Button | What it does |
@@ -56,6 +57,8 @@ The launcher detects your GPU generation, VRAM, RAM and CPU threads and picks se
 | F11 or Alt+Enter | Borderless fullscreen on/off |
 | F2 or `~` | Mouse-look on/off (Esc frees the cursor) |
 | Mouse and keyboard | Mapped to the controller when "Mouse and keyboard" is On |
+| Left / right mouse | Shoot / aim. Mouse wheel opens the weapon wheel; move the mouse to pick |
+| F | Enter / exit a vehicle; inside, W / S are gas and brake, right mouse aims and left mouse shoots |
 
 A controller works as well.
 
