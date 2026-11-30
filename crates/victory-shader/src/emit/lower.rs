@@ -3732,9 +3732,18 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let page = self.memory_page(lo, hi);
+        let (slot, start, there) = self.memory_entry(page, guard, store);
+        self.page_there = Some(there);
+        self.memory_view(slot, start, lo)
+    }
+
+    /// The number of the 64 KiB page of the address `lo`, `hi`: its entry in
+    /// the directory.
+    fn memory_page(&mut self, lo: V, hi: V) -> V {
+        use super::shader::MEMORY_PAGES;
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k16, k8) = (k(self, 16), k(self, 0xFF));
         let low = self.s.m.bin(c, Bin::LShr, lo, k16);
@@ -3748,6 +3757,20 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
         self.s.m.tag(page, Tag::Clamp);
+        page
+    }
+
+    /// The look in the directory for `page` ([`Lower::memory_page`]): the
+    /// heap slot of the view of the copy that holds it (the null view's
+    /// without a copy, and with `store` for a page that is not to be
+    /// written), the page's first byte in that view, and whether there is a
+    /// copy. Leaves the number of a page without one for the host, for lanes
+    /// that run (`guard`). Goes on in another block.
+    fn memory_entry(&mut self, page: V, guard: Option<V>, store: bool) -> (V, V, V) {
+        use super::shader::{MEMORY_FAULTS, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let c = self.cur;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
@@ -3793,7 +3816,7 @@ impl<'a> Lower<'a> {
         );
         self.end_guarded(noting, &[]);
         let c = self.cur;
-        self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
+        let there = self.s.m.cmp(c, pred::NE, copy, zero);
         let copy = if store {
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
             self.s.m.select(c, closed, zero, copy)
@@ -3802,14 +3825,120 @@ impl<'a> Lower<'a> {
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
+        (slot, start, there)
+    }
+
+    /// The raw view at heap slot `slot` and the byte in it of the address
+    /// whose low dword is `lo`, for a page that begins at byte `start` there
+    /// ([`Lower::memory_entry`]).
+    fn memory_view(&mut self, slot: V, start: V, lo: V) -> (V, V) {
+        let c = self.cur;
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
-        let k64k = k(self, 0xFFFF);
+        let h = self.memory_handle(c, slot);
+        let k64k = self.s.m.i32(0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
         (h, byte)
+    }
+
+    /// `n` dwords at `byte` of the raw view `h`, read by one call.
+    fn memory_words(&mut self, h: V, byte: V, n: u8) -> Vec<V> {
+        let c = self.cur;
+        let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(c, r, u32::from(k));
+                self.as_int(x)
+            })
+            .collect()
+    }
+
+    /// The handle of the raw view of title memory at heap slot `slot`, made
+    /// in `block`.
+    fn memory_handle(&mut self, block: usize, slot: V) -> V {
+        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        self.s.heap_handle(block, slot, false, true, (11 | 0x1000 | coherent, 0))
+    }
+
+    /// Whether this program's loads by address take their view by a loop
+    /// over the wave's distinct copies ([`Lower::memory_peel_words`]):
+    /// `VICTORY_MEMORY_PEEL=1` (loads of two dwords or more) or `=2` (all),
+    /// in programs that walk the title's structures (not the structure
+    /// builder's).
+    fn memory_peels(&self, n: u8) -> bool {
+        let level = super::memory_peel();
+        (level >= 2 || (level == 1 && n > 1)) && !crate::spill::is_spilled(self.x.native)
+    }
+
+    /// `n` dwords at byte `byte` of the raw view at heap slot `slot` (which
+    /// differs between lanes), read with one view per distinct slot in the
+    /// wave: each turn takes the wave's smallest slot not yet read (a
+    /// wave-wide minimum, so the view's index is uniform and the view needs
+    /// no per-load waterfall), and the lanes holding it read. The wave
+    /// operations sit where every lane runs (the loop's head and latch), so
+    /// nothing hangs on how lanes reconverge. Goes on in another block.
+    fn memory_peel_words(&mut self, slot: V, byte: V, n: u8, guard: Option<V>) -> Vec<V> {
+        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
+        let pre = self.cur;
+        let (head, body, latch, exit) =
+            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(head));
+        // Head: the smallest slot of the lanes not done.
+        let done = self.s.m.phi(head, i1t);
+        let olds: Vec<V> = (0..n).map(|_| self.s.m.phi(head, i32t)).collect();
+        let none = self.s.m.i32(u32::MAX);
+        let candidate = self.s.m.select(head, done, none, slot);
+        let (min, unsigned) = (self.s.m.i8(2), self.s.m.i8(1));
+        let turn = self.s.op(head, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[candidate, min, unsigned]);
+        let yes = self.s.m.bool(true);
+        let waiting = self.s.m.bin(head, Bin::Xor, done, yes);
+        let same = self.s.m.cmp(head, pred::EQ, slot, turn);
+        let mine = self.s.m.bin(head, Bin::And, waiting, same);
+        let done_after = self.s.m.bin(head, Bin::Or, done, mine);
+        self.s.m.terminate(head, Term::CondBr(mine, body, latch));
+        // Body: this turn's lanes read through the one view.
+        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        let h = self.s.heap_handle(body, turn, false, false, (11 | 0x1000 | coherent, 0));
+        self.cur = body;
+        let read = self.memory_words(h, byte, n);
+        self.s.m.terminate(body, Term::Br(latch));
+        // Latch: go round while any lane is left.
+        let news: Vec<V> = read
+            .iter()
+            .zip(&olds)
+            .map(|(&r, &o)| {
+                let phi = self.s.m.phi(latch, i32t);
+                self.s.m.set_phi(phi, vec![(r, body), (o, head)]);
+                phi
+            })
+            .collect();
+        let left = self.s.m.bin(latch, Bin::Xor, done_after, yes);
+        let more = self.s.op(latch, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[left]);
+        self.s.m.terminate(latch, Term::CondBr(more, head, exit));
+        // Lanes whose result is not kept (`guard` false) start done: they
+        // add no turns of their own.
+        let start = match guard {
+            Some(g) => self.s.m.bin(pre, Bin::Xor, g, yes),
+            None => self.s.m.bool(false),
+        };
+        self.s.m.set_phi(done, vec![(start, pre), (done_after, latch)]);
+        let iu = self.s.m.undef(i32t);
+        for (&o, &v) in olds.iter().zip(&news) {
+            self.s.m.set_phi(o, vec![(iu, pre), (v, latch)]);
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        self.cur = exit;
+        news
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -3912,6 +4041,19 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            if self.memory_peels(n) {
+                let page = self.memory_page(lo, hi);
+                let (slot, start, there) = self.memory_entry(page, guard, false);
+                self.page_there = Some(there);
+                let k64k = self.s.m.i32(0xFFFF);
+                let within = self.s.m.bin(self.cur, Bin::And, lo, k64k);
+                let byte = self.s.m.bin(self.cur, Bin::Add, start, within);
+                let words = self.memory_peel_words(slot, byte, n, guard);
+                for (k, x) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
             let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
