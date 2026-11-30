@@ -150,6 +150,10 @@ fn build() -> [u8; BUILD_LEN] {
             0 => {}
             level => bytes.extend_from_slice(format!("VICTORY_MEMORY_PEEL={level}").as_bytes()),
         }
+        // `VICTORY_MEMORY_UINT4=1`: peeled 16-byte loads read a structured view.
+        if victory_shader::emit::memory_uint4() {
+            bytes.extend_from_slice(b"VICTORY_MEMORY_UINT4=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
